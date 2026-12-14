@@ -1,18 +1,25 @@
 """File storage: Cloudinary in production, local disk for development/tests.
 
 Only the resulting URL is stored in the database.
+Safe deletion and replacement checks ensure shared assets are never broken.
 """
 import io
+import logging
 import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import HTTPException, UploadFile
 from PIL import Image, UnidentifiedImageError
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+
+logger = logging.getLogger("dept_hub.storage")
 
 IMAGE_FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp", "GIF": "gif"}
 FOLDER_RE = re.compile(r"^[a-z0-9-]{1,40}$")
@@ -96,3 +103,108 @@ def store_upload(upload: UploadFile, kind: str, folder: str) -> StoredFile:
     filename = f"{name}.{ext}"
     (target_dir / filename).write_bytes(data)
     return StoredFile(url=f"/media/{folder}/{filename}", public_id=f"{folder}/{filename}", kind=kind, bytes=len(data))
+
+
+def parse_cloudinary_url(url: str) -> tuple[str, str] | None:
+    """Extract (public_id, resource_type) from a Cloudinary delivery URL."""
+    if not url or "res.cloudinary.com" not in url:
+        return None
+    m = re.search(r"/(image|raw|video)/upload/(?:(?:[a-zA-Z0-9_,]+)/)?(?:v\d+/)?(.+)$", url)
+    if not m:
+        return None
+    resource_type, rest = m.group(1), m.group(2)
+    if resource_type == "image":
+        public_id = re.sub(r"\.[a-zA-Z0-9]+$", "", rest)
+    else:
+        public_id = rest
+    return public_id, resource_type
+
+
+def _get_media_columns():
+    """Lazily import models and return mapping of (ModelClass, [column_names])."""
+    from app import models as M
+
+    return [
+        (M.Department, ["college_logo_url", "hero_image_url", "hod_photo_url"]),
+        (M.Highlight, ["image_url"]),
+        (M.Mou, ["logo_url", "document_url"]),
+        (M.Faculty, ["photo_url"]),
+        (M.Student, ["photo_url"]),
+        (M.Alumnus, ["photo_url"]),
+        (M.Laboratory, ["image_url"]),
+        (M.AcademicDocument, ["file_url"]),
+        (M.FacultyAchievement, ["image_url", "document_url"]),
+        (M.StudentAchievement, ["image_url", "certificate_url"]),
+        (M.Event, ["poster_url"]),
+        (M.Opportunity, ["poster_url"]),
+        (M.Recruiter, ["logo_url"]),
+        (M.GalleryAlbum, ["cover_image_url"]),
+        (M.GalleryImage, ["image_url"]),
+    ]
+
+
+def is_media_url_referenced(
+    db: Session, target_url: str, exclude_model: Any = None, exclude_id: int | None = None
+) -> bool:
+    """Return True if target_url is referenced anywhere in the database."""
+    if not target_url:
+        return False
+    for model_cls, cols in _get_media_columns():
+        for col_name in cols:
+            col_attr = getattr(model_cls, col_name)
+            stmt = select(func.count()).select_from(model_cls).where(col_attr == target_url)
+            if exclude_model is not None and model_cls == exclude_model and exclude_id is not None:
+                stmt = stmt.where(model_cls.id != exclude_id)
+            if (db.scalar(stmt) or 0) > 0:
+                return True
+    return False
+
+
+def delete_media_asset(
+    url: str | None, db: Session, exclude_model: Any = None, exclude_id: int | None = None
+) -> bool:
+    """Safely delete an asset if and only if no other database record references it.
+
+    Supports both Cloudinary assets and local fallback media files.
+    """
+    if not url:
+        return False
+
+    # Guard: Check if the asset is still referenced elsewhere in SQLite
+    if is_media_url_referenced(db, url, exclude_model=exclude_model, exclude_id=exclude_id):
+        logger.info("Asset %s is still referenced by another record; skipping physical deletion.", url)
+        return False
+
+    # 1. Cloudinary Asset Cleanup
+    cloudinary_info = parse_cloudinary_url(url)
+    if cloudinary_info:
+        settings = get_settings()
+        if settings.use_cloudinary:
+            public_id, resource_type = cloudinary_info
+            try:
+                import cloudinary.uploader
+
+                configure_cloudinary()
+                result = cloudinary.uploader.destroy(public_id, resource_type=resource_type)
+                logger.info("Cloudinary asset %s destroyed: %s", public_id, result)
+                return True
+            except Exception as e:
+                logger.warning("Failed to delete Cloudinary asset %s: %s", public_id, e)
+                return False
+        return False
+
+    # 2. Local Fallback Media Cleanup
+    if url.startswith("/media/"):
+        settings = get_settings()
+        rel_path = url[len("/media/") :]
+        local_file = Path(settings.media_dir) / rel_path
+        if local_file.exists() and local_file.is_file():
+            try:
+                local_file.unlink()
+                logger.info("Local media file deleted: %s", local_file)
+                return True
+            except OSError as e:
+                logger.warning("Failed to delete local media file %s: %s", local_file, e)
+                return False
+
+    return False

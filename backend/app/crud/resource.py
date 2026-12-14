@@ -26,6 +26,7 @@ from app.db.session import get_db
 from app.models import Admin
 from app.schemas.common import STATUSES, Page
 from app.services.audit import log_activity
+from app.services.storage import delete_media_asset
 
 PUBLISHED = "PUBLISHED"
 
@@ -322,11 +323,24 @@ def build_admin_router(res: Resource) -> APIRouter:
         obj = get_by_ident(db, res, str(record_id), public=False)
         data = payload.model_dump()
         changed = sorted(k for k, v in data.items() if getattr(obj, k) != v)
+
+        # Track old media URLs being replaced for safe cleanup
+        old_media_to_delete = []
+        for k in changed:
+            if k.endswith("_url") and not any(k.startswith(p) for p in ("external_", "website_", "registration_", "github_", "linkedin_", "google_scholar_", "orcid_", "demo_")):
+                old_val = getattr(obj, k)
+                if old_val and old_val != data.get(k):
+                    old_media_to_delete.append(old_val)
+
         obj = save_record(db, res, obj, data, admin)
         log_activity(db, admin=admin, action="UPDATE", module=res.key, record_id=obj.id,
                      record_label=label_of(res, obj), details={"changed": changed}, request=request)
         db.commit()
         db.refresh(obj)
+
+        for old_url in old_media_to_delete:
+            delete_media_asset(old_url, db, exclude_model=res.model, exclude_id=record_id)
+
         return schema_read.model_validate(obj)
 
     @router.delete("/{record_id}", status_code=204, name=f"admin_delete_{res.key}")
@@ -336,10 +350,21 @@ def build_admin_router(res: Resource) -> APIRouter:
             raise HTTPException(400, "Permanent deletion requires confirm=true. Consider archiving instead.")
         obj = get_by_ident(db, res, str(record_id), public=False)
         label = label_of(res, obj)
+
+        media_to_delete = []
+        for col in obj.__table__.columns:
+            if col.name.endswith("_url") and not any(col.name.startswith(p) for p in ("external_", "website_", "registration_", "github_", "linkedin_", "google_scholar_", "orcid_", "demo_")):
+                val = getattr(obj, col.name, None)
+                if val:
+                    media_to_delete.append(val)
+
         db.delete(obj)
         log_activity(db, admin=admin, action="DELETE", module=res.key, record_id=record_id,
                      record_label=label, request=request)
         db.commit()
+
+        for url in media_to_delete:
+            delete_media_asset(url, db, exclude_model=res.model, exclude_id=record_id)
 
     @router.post("/bulk", name=f"admin_bulk_{res.key}")
     def bulk(body: BulkAction, request: Request, db: Session = Depends(get_db),
@@ -347,8 +372,14 @@ def build_admin_router(res: Resource) -> APIRouter:
         if body.action == "delete" and not body.confirm:
             raise HTTPException(400, "Permanent deletion requires confirm=true.")
         objs = db.scalars(select(res.model).where(res.model.id.in_(body.ids))).unique().all()
+        bulk_media_to_delete = []
         for obj in objs:
             if body.action == "delete":
+                for col in obj.__table__.columns:
+                    if col.name.endswith("_url") and not any(col.name.startswith(p) for p in ("external_", "website_", "registration_", "github_", "linkedin_", "google_scholar_", "orcid_", "demo_")):
+                        val = getattr(obj, col.name, None)
+                        if val:
+                            bulk_media_to_delete.append(val)
                 db.delete(obj)
                 action = "DELETE"
             else:
@@ -358,6 +389,10 @@ def build_admin_router(res: Resource) -> APIRouter:
             log_activity(db, admin=admin, action=action, module=res.key, record_id=obj.id,
                          record_label=label_of(res, obj), request=request)
         db.commit()
+
+        for url in bulk_media_to_delete:
+            delete_media_asset(url, db)
+
         return {"updated": len(objs)}
 
     return router
