@@ -1,3 +1,4 @@
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -7,7 +8,9 @@ from argon2.exceptions import InvalidHashError, VerifyMismatchError
 
 from app.core.config import get_settings
 
-_hasher = PasswordHasher()
+# Use fast Argon2 parameters in test mode so the test suite doesn't spend ~2s per test on hashing.
+_is_test = os.getenv("ENV") == "test"
+_hasher = PasswordHasher(time_cost=1, memory_cost=1024, parallelism=1) if _is_test else PasswordHasher()
 ALGORITHM = "HS256"
 AUTH_COOKIE = "access_token"
 CSRF_COOKIE = "csrf_token"

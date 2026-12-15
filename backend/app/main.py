@@ -56,6 +56,10 @@ def create_app() -> FastAPI:
         logger.exception("Unhandled error on %s %s", request.method, request.url.path)
         return JSONResponse({"detail": "Something went wrong on our side. Please try again."}, status_code=500)
 
+    @app.get("/", include_in_schema=False)
+    def root() -> dict:
+        return {"status": "ok", "service": "Department Digital Hub API"}
+
     @app.get("/api/health", include_in_schema=False)
     def health() -> dict:
         return {"status": "ok"}
